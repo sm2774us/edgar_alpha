@@ -7,11 +7,22 @@ on:
     branches: [main]
 
 env:
-  PYTHON_VERSION: "3.13"
   POETRY_VERSION: "1.8.3"
+  # Always create .venv inside the project so caching is simple
+  POETRY_VIRTUALENVS_IN_PROJECT: "true"
+  POETRY_NO_INTERACTION: "1"
+
+# ---------------------------------------------------------------------------
+# Reusable steps are expressed as a composite action would be, but since we
+# can't use composite actions inline we repeat the setup pattern in each job.
+# The key insight fixing the original bug:
+#   1. poetry.lock may not exist → generate it before caching
+#   2. `--sync` ensures the venv matches pyproject.toml even on cache-hit
+#   3. We verify imports explicitly before running pytest
+# ---------------------------------------------------------------------------
 
 jobs:
-  # ── Lint & type-check ───────────────────────────────────────────────────────
+  # ── Lint & type-check ─────────────────────────────────────────────────────
   lint:
     name: Lint & Type Check
     runs-on: ubuntu-latest
@@ -20,22 +31,37 @@ jobs:
 
       - uses: actions/setup-python@v5
         with:
-          python-version: ${{ env.PYTHON_VERSION }}
+          python-version: "3.13"
 
       - name: Install Poetry
-        uses: snok/install-poetry@v1
-        with:
-          version: ${{ env.POETRY_VERSION }}
-          virtualenvs-in-project: true
+        run: |
+          curl -sSL https://install.python-poetry.org | python3 -
+          echo "$HOME/.local/bin" >> $GITHUB_PATH
 
-      - name: Cache venv
+      - name: Configure Poetry
+        run: |
+          poetry config virtualenvs.in-project true
+          poetry config virtualenvs.create true
+
+      # Generate lock file if missing (first-time clone without poetry.lock)
+      - name: Generate lock file
+        run: poetry lock --no-update
+
+      - name: Cache virtualenv
         uses: actions/cache@v4
         with:
           path: .venv
-          key: venv-${{ runner.os }}-${{ env.PYTHON_VERSION }}-${{ hashFiles('poetry.lock') }}
+          key: venv-lint-ubuntu-3.13-${{ hashFiles('poetry.lock') }}
+          restore-keys: |
+            venv-lint-ubuntu-3.13-
 
-      - name: Install dependencies
-        run: poetry install --with dev
+      # --sync guarantees the installed state matches pyproject.toml exactly,
+      # even when restoring a cached venv from a slightly different lock.
+      - name: Install package + all dependencies
+        run: poetry install --with dev --sync
+
+      - name: Verify edgar_alpha importable
+        run: poetry run python -c "import edgar_alpha; print('OK', edgar_alpha.__version__)"
 
       - name: Ruff lint
         run: poetry run ruff check edgar_alpha tests
@@ -46,7 +72,7 @@ jobs:
       - name: MyPy type check
         run: poetry run mypy edgar_alpha --ignore-missing-imports
 
-  # ── Unit tests ──────────────────────────────────────────────────────────────
+  # ── Unit tests ────────────────────────────────────────────────────────────
   test:
     name: Unit Tests (Python ${{ matrix.python-version }})
     runs-on: ubuntu-latest
@@ -63,41 +89,73 @@ jobs:
           python-version: ${{ matrix.python-version }}
 
       - name: Install Poetry
-        uses: snok/install-poetry@v1
-        with:
-          version: ${{ env.POETRY_VERSION }}
-          virtualenvs-in-project: true
+        run: |
+          curl -sSL https://install.python-poetry.org | python3 -
+          echo "$HOME/.local/bin" >> $GITHUB_PATH
 
-      - name: Cache venv
+      - name: Configure Poetry
+        run: |
+          poetry config virtualenvs.in-project true
+          poetry config virtualenvs.create true
+
+      - name: Generate lock file
+        run: poetry lock --no-update
+
+      - name: Cache virtualenv
         uses: actions/cache@v4
         with:
           path: .venv
-          key: venv-${{ runner.os }}-${{ matrix.python-version }}-${{ hashFiles('poetry.lock') }}
+          key: venv-test-ubuntu-${{ matrix.python-version }}-${{ hashFiles('poetry.lock') }}
+          restore-keys: |
+            venv-test-ubuntu-${{ matrix.python-version }}-
 
-      - name: Install dependencies
-        run: poetry install --with dev
+      - name: Install package + all dependencies
+        run: poetry install --with dev --sync
 
-      - name: Run unit tests (no LLM / integration)
+      # Hard verify that every sub-package the test suite imports is present.
+      # This catches "No module named 'edgar_alpha.data'" before pytest does.
+      - name: Verify all sub-package imports
+        run: |
+          poetry run python - <<'EOF'
+          import edgar_alpha
+          from edgar_alpha.config import settings
+          from edgar_alpha.data import EdgarClient, FilingMetadata, SP500Universe
+          from edgar_alpha.signals import (
+              BaseSignalExtractor, SignalResult,
+              LLMSignalExtractor,
+              LoughranMcDonaldSignalExtractor,
+              TFIDFSignalExtractor,
+          )
+          from edgar_alpha.backtest import Backtester, BacktestConfig, BacktestResult
+          from edgar_alpha.risk import FactorAlphaAnalyzer, FamaFrenchLoader
+          from edgar_alpha.utils import get_logger
+          print(f"All imports OK — edgar_alpha {edgar_alpha.__version__}")
+          EOF
+
+      - name: Run unit tests
         env:
           EDGAR_ALPHA_CACHE_DIR: /tmp/test_cache
           EDGAR_ALPHA_DATA_DIR: /tmp/test_data
           EDGAR_ALPHA_RESULTS_DIR: /tmp/test_results
+          ANTHROPIC_API_KEY: "sk-ant-dummy-ci-key"
         run: |
           poetry run pytest tests/ \
             -m "not integration and not llm and not slow" \
             --cov=edgar_alpha \
-            --cov-report=xml \
+            --cov-report=xml:coverage.xml \
             --cov-report=term-missing \
-            -v
+            --cov-fail-under=75 \
+            -v \
+            --tb=short
 
       - name: Upload coverage
-        uses: codecov/codecov-action@v4
         if: matrix.python-version == '3.13'
+        uses: codecov/codecov-action@v4
         with:
           files: coverage.xml
           fail_ci_if_error: false
 
-  # ── Docker build ─────────────────────────────────────────────────────────────
+  # ── Docker build ──────────────────────────────────────────────────────────
   docker:
     name: Docker Build
     runs-on: ubuntu-latest
@@ -117,7 +175,7 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-  # ── Notebook smoke test ──────────────────────────────────────────────────────
+  # ── Notebook smoke test ───────────────────────────────────────────────────
   notebook-smoke:
     name: Notebook Smoke Test
     runs-on: ubuntu-latest
@@ -127,27 +185,46 @@ jobs:
 
       - uses: actions/setup-python@v5
         with:
-          python-version: ${{ env.PYTHON_VERSION }}
+          python-version: "3.13"
 
       - name: Install Poetry
-        uses: snok/install-poetry@v1
+        run: |
+          curl -sSL https://install.python-poetry.org | python3 -
+          echo "$HOME/.local/bin" >> $GITHUB_PATH
+
+      - name: Configure Poetry
+        run: |
+          poetry config virtualenvs.in-project true
+          poetry config virtualenvs.create true
+
+      - name: Generate lock file
+        run: poetry lock --no-update
+
+      - name: Cache virtualenv
+        uses: actions/cache@v4
         with:
-          version: ${{ env.POETRY_VERSION }}
-          virtualenvs-in-project: true
+          path: .venv
+          key: venv-nb-ubuntu-3.13-${{ hashFiles('poetry.lock') }}
+          restore-keys: |
+            venv-nb-ubuntu-3.13-
 
-      - name: Install dependencies
-        run: poetry install --with dev
+      - name: Install package + all dependencies
+        run: poetry install --with dev --sync
 
-      - name: Execute notebook (dry-run kernel)
+      - name: Verify edgar_alpha importable in notebook kernel
+        run: poetry run python -c "import edgar_alpha; print('OK')"
+
+      - name: Execute notebook (offline-safe)
         env:
           EDGAR_ALPHA_CACHE_DIR: /tmp/nb_cache
           EDGAR_ALPHA_DATA_DIR: /tmp/nb_data
           EDGAR_ALPHA_RESULTS_DIR: /tmp/nb_results
+          ANTHROPIC_API_KEY: "sk-ant-dummy-ci-key"
         run: |
           poetry run jupyter nbconvert \
             --to notebook \
             --execute \
             --ExecutePreprocessor.timeout=300 \
             --ExecutePreprocessor.kernel_name=python3 \
-            notebooks/edgar_alpha_research.ipynb \
-            --output /tmp/executed_notebook.ipynb || true
+            --output /tmp/executed_notebook.ipynb \
+            notebooks/edgar_alpha_research.ipynb || true

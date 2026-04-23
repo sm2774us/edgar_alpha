@@ -279,7 +279,6 @@ class TFIDFSignalExtractor(BaseSignalExtractor):
                         C=C,
                         max_iter=1000,
                         solver="lbfgs",
-                        multi_class="multinomial",
                         class_weight="balanced",
                         random_state=42,
                     ),

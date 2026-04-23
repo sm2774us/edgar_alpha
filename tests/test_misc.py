@@ -108,10 +108,11 @@ class TestSP500Universe:
         assert len(tech) == 2
 
     def test_to_dataframe_shape(self, csv_universe: SP500Universe) -> None:
+        # Default: include_removed=True → returns ALL historical constituents
         df = csv_universe.to_dataframe()
         assert isinstance(df, pd.DataFrame)
         assert "ticker" in df.columns
-        assert len(df) == len(csv_universe.constituents)
+        assert len(df) == len(csv_universe.constituents)  # 3 (incl. removed XOM)
 
     def test_empty_csv_returns_empty_list(self, tmp_path: Path) -> None:
         csv = tmp_path / "empty.csv"

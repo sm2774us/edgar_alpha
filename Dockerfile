@@ -18,19 +18,26 @@ RUN curl -sSL https://install.python-poetry.org | python3 - \
 
 WORKDIR /app
 
-# ── Install dependencies (layer-cached) ─────────────────────────────────────
+# ── Copy dependency manifests first (layer-cached) ──────────────────────────
 COPY pyproject.toml poetry.lock* ./
+
+# Generate lock if not provided (first-time build without committed lock)
+RUN poetry lock --no-update 2>/dev/null || poetry lock
+
+# Install runtime dependencies only (no root package yet → better layer caching)
 RUN poetry install --without dev --no-root
 
-# ── Install package ──────────────────────────────────────────────────────────
+# ── Install the edgar_alpha package itself ────────────────────────────────────
 COPY . .
 RUN poetry install --without dev
 
-# ── Directories ──────────────────────────────────────────────────────────────
-RUN mkdir -p /app/data /app/results /app/.edgar_cache /app/configs
+# ── Verify the package is importable inside the container ────────────────────
+RUN poetry run python -c "import edgar_alpha; print('edgar_alpha', edgar_alpha.__version__, 'OK')"
 
-# ── Non-root user ────────────────────────────────────────────────────────────
-RUN useradd -m -u 1001 edgar && chown -R edgar:edgar /app
+# ── Directories & non-root user ───────────────────────────────────────────────
+RUN mkdir -p /app/data /app/results /app/.edgar_cache /app/configs \
+    && useradd -m -u 1001 edgar \
+    && chown -R edgar:edgar /app
 USER edgar
 
 EXPOSE 8888
