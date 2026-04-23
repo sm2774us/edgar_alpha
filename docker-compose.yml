@@ -1,0 +1,50 @@
+version: "3.9"
+
+services:
+  # ── Jupyter notebook server ─────────────────────────────────────────────────
+  notebook:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: edgar-alpha:latest
+    container_name: edgar_alpha_notebook
+    env_file: .env
+    environment:
+      - EDGAR_ALPHA_DATA_DIR=/app/data
+      - EDGAR_ALPHA_RESULTS_DIR=/app/results
+      - EDGAR_ALPHA_CACHE_DIR=/app/.edgar_cache
+    ports:
+      - "8888:8888"
+    volumes:
+      - ./data:/app/data
+      - ./results:/app/results
+      - ./.edgar_cache:/app/.edgar_cache
+      - ./notebooks:/app/notebooks
+      - ./configs:/app/configs
+    networks:
+      - edgar_net
+    restart: unless-stopped
+
+  # ── Test runner (CI-equivalent) ─────────────────────────────────────────────
+  test:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: edgar-alpha:latest
+    container_name: edgar_alpha_test
+    env_file: .env
+    environment:
+      - EDGAR_ALPHA_CACHE_DIR=/tmp/test_cache
+      - EDGAR_ALPHA_DATA_DIR=/tmp/test_data
+      - EDGAR_ALPHA_RESULTS_DIR=/tmp/test_results
+    command: pytest tests/ -v --timeout=120 -m "not integration and not llm and not slow"
+    volumes:
+      - .:/app
+    networks:
+      - edgar_net
+    profiles:
+      - test
+
+networks:
+  edgar_net:
+    driver: bridge
